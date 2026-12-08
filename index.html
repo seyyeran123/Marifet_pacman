@@ -1,0 +1,412 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Işık Labirenti</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      background: #101923;
+      color: #f4f3dd;
+      font-family: system-ui, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px 16px; }
+    main { max-width: 900px; margin: auto; }
+    h1 { margin: 0; font-size: clamp(2.3rem, 7vw, 4rem); }
+    p { line-height: 1.5; }
+
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(0, 600px) minmax(240px, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+
+    section, aside {
+      padding: 16px;
+      border: 1px solid #355565;
+      border-radius: 16px;
+      background: #162633;
+    }
+
+    canvas { display: block; width: 100%; height: auto; border-radius: 8px; }
+    #stats { margin: 0 0 12px; font-weight: 700; }
+    #message { margin-bottom: 0; color: #fbd77f; }
+
+    button {
+      font: inherit;
+      font-weight: 700;
+      padding: 8px 12px;
+      margin: 0 4px 6px 0;
+      border: 1px solid #51717b;
+      border-radius: 8px;
+      color: #f4f3dd;
+      background: #233c48;
+      cursor: pointer;
+    }
+
+    #start { background: #fbd77f; color: #172633; }
+    #cameraView { position: relative; overflow: hidden; border-radius: 8px; }
+    video { display: block; width: 100%; transform: scaleX(-1); }
+
+    #guide, #tip { position: absolute; pointer-events: none; }
+    #guide { inset: 34%; border: 1px dashed white; border-radius: 4px; }
+
+    #tip {
+      width: 12px;
+      height: 12px;
+      border: 2px solid #101923;
+      border-radius: 50%;
+      background: #fbd77f;
+      transform: translate(-50%, -50%);
+    }
+
+    @media (max-width: 680px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Işık Labirenti</h1>
+  <p>Işık parçalarını topla, devriye dronlarından kaç.</p>
+
+  <div class="layout">
+    <section aria-label="Oyun">
+      <p id="stats"></p>
+      <canvas id="maze" width="544" height="416" aria-label="Labirent"></canvas>
+      <p id="message" role="status">Başlamak için Başlat düğmesine bas.</p>
+    </section>
+
+    <aside aria-label="Kontroller">
+      <button id="start">Başlat</button>
+      <button id="camera">Kamerayı aç</button>
+      <div id="cameraView" hidden>
+        <video id="video" muted autoplay playsinline></video>
+        <div id="guide" aria-hidden="true"></div>
+        <div id="tip" aria-hidden="true" hidden></div>
+      </div>
+      <p id="tracking" role="status">Kamera kapalı.</p>
+      <p>İşaret parmağının ucunu karenin sağına, soluna, üstüne veya altına götür. Robot bir duvara gelene kadar ilerler.</p>
+      <p><strong>Klavye</strong> · Yön tuşları veya W A S D</p>
+    </aside>
+  </div>
+</main>
+
+<script type="module">
+  const maze = [
+    "#################",
+    "#.......#.......#",
+    "#.###.#.#.#.###.#",
+    "#.#...#...#...#.#",
+    "#.#.#####.###.#.#",
+    "#...............#",
+    "###.#.##.##.#.###",
+    "#...#.......#...#",
+    "#.#.###.###.###.#",
+    "#.#.....#.......#",
+    "#.#####.#.#####.#",
+    "#...............#",
+    "#################"
+  ];
+
+  const get = selector => document.querySelector(selector);
+  const canvas = get("#maze");
+  const ctx = canvas.getContext("2d");
+  const stats = get("#stats");
+  const message = get("#message");
+  const startButton = get("#start");
+  const cameraButton = get("#camera");
+  const cameraView = get("#cameraView");
+  const video = get("#video");
+  const tip = get("#tip");
+  const tracking = get("#tracking");
+
+  const tile = 32;
+  const directions = {
+    up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0]
+  };
+  const keys = new Map([
+    ["arrowup", "up"], ["arrowdown", "down"],
+    ["arrowleft", "left"], ["arrowright", "right"],
+    ["w", "up"], ["s", "down"], ["a", "left"], ["d", "right"]
+  ]);
+
+  let player, drones, lights, score, heading, wanted, playing;
+  let lastPlayerStep = 0, lastDroneStep = 0;
+  let stream, detector, lastVideoTime = -1, lastDetection = -Infinity;
+
+  function cellId({x, y}) {
+    return y * maze[0].length + x;
+  }
+
+  function walkable({x, y}) {
+    return maze[y]?.[x] === ".";
+  }
+
+  function step({x, y}, [dx, dy]) {
+    return {x: x + dx, y: y + dy};
+  }
+
+  function neighbors(cell) {
+    return Object.values(directions).map(dir => step(cell, dir)).filter(walkable);
+  }
+
+  function updateStats() {
+    stats.textContent = `Puan ${score} · Kalan ışık ${lights.size}`;
+  }
+
+  function reset() {
+    player = {x: 1, y: 1};
+    drones = [
+      {x: 15, y: 1, color: "#e791ac", chase: true},
+      {x: 15, y: 11, color: "#a18aed", chase: false}
+    ];
+    lights = new Set();
+    maze.forEach((row, y) => [...row].forEach((cell, x) => {
+      if (cell === ".") lights.add(cellId({x, y}));
+    }));
+    lights.delete(cellId(player));
+    score = 0;
+    heading = null;
+    wanted = null;
+    playing = false;
+    updateStats();
+  }
+
+  function finish(text) {
+    playing = false;
+    message.textContent = text;
+    startButton.textContent = "Tekrar oyna";
+  }
+
+  function caught() {
+    if (!drones.some(drone => cellId(drone) === cellId(player))) return false;
+    finish(`Bir dron seni yakaladı. Puanın ${score}.`);
+    return true;
+  }
+
+  function movePlayer() {
+    if (wanted && walkable(step(player, directions[wanted]))) heading = wanted;
+    if (heading) {
+      const next = step(player, directions[heading]);
+      if (walkable(next)) player = next;
+    }
+
+    if (caught()) return;
+    if (lights.delete(cellId(player))) {
+      score += 10;
+      updateStats();
+    }
+    if (lights.size === 0) finish(`Bütün ışıkları topladın! Puanın ${score}.`);
+  }
+
+  function distancesFromPlayer() {
+    const distances = new Map([[cellId(player), 0]]);
+    const queue = [player];
+
+    for (let i = 0; i < queue.length; i++) {
+      const current = queue[i];
+      for (const next of neighbors(current)) {
+        const id = cellId(next);
+        if (distances.has(id)) continue;
+        distances.set(id, distances.get(cellId(current)) + 1);
+        queue.push(next);
+      }
+    }
+    return distances;
+  }
+
+  function moveDrones() {
+    const distances = distancesFromPlayer();
+    for (const drone of drones) {
+      let options = neighbors(drone);
+      if (options.length > 1) {
+        options = options.filter(cell => cellId(cell) !== drone.previous);
+      }
+      if (!options.length) continue;
+
+      const next = drone.chase
+        ? options.reduce((best, cell) =>
+            distances.get(cellId(cell)) < distances.get(cellId(best)) ? cell : best)
+        : options[Math.floor(Math.random() * options.length)];
+
+      drone.previous = cellId(drone);
+      drone.x = next.x;
+      drone.y = next.y;
+      if (caught()) return;
+    }
+  }
+
+  function draw() {
+    ctx.fillStyle = "#0e1b26";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    maze.forEach((row, y) => [...row].forEach((cell, x) => {
+      const left = x * tile, top = y * tile;
+      if (cell === "#") {
+        ctx.fillStyle = "#284855";
+        ctx.fillRect(left + 1, top + 1, tile - 2, tile - 2);
+        ctx.fillStyle = "#375d68";
+        ctx.fillRect(left + 3, top + 3, tile - 6, 2);
+      } else if (lights.has(cellId({x, y}))) {
+        ctx.fillStyle = "#acd7a1";
+        ctx.fillRect(left + 14, top + 14, 4, 4);
+      }
+    }));
+
+    for (const drone of drones) {
+      ctx.save();
+      ctx.translate(drone.x * tile + 16, drone.y * tile + 16);
+      ctx.rotate(Math.PI / 4);
+      ctx.fillStyle = drone.color;
+      ctx.fillRect(-8, -8, 16, 16);
+      ctx.fillStyle = "#101923";
+      ctx.fillRect(-3, -3, 6, 6);
+      ctx.restore();
+    }
+
+    const x = player.x * tile, y = player.y * tile;
+    ctx.fillStyle = "#fbd77f";
+    ctx.fillRect(x + 6, y + 7, 20, 18);
+    ctx.fillStyle = "#0e1b26";
+    ctx.fillRect(x + 10, y + 12, 12, 5);
+    const [dx, dy] = directions[heading] || [0, 0];
+    ctx.fillStyle = "#fff8cb";
+    ctx.fillRect(x + 14 + dx * 10, y + 14 + dy * 10, 4, 4);
+  }
+
+  function setTracking(text) {
+    if (tracking.textContent !== text) tracking.textContent = text;
+  }
+
+  function readHand(now) {
+    if (!stream || !detector || video.readyState < 2 ||
+        video.currentTime === lastVideoTime || now - lastDetection < 50) return;
+
+    lastVideoTime = video.currentTime;
+    lastDetection = now;
+    const finger = detector.detectForVideo(video, now).landmarks[0]?.[8];
+    tip.hidden = !finger;
+
+    if (!finger) {
+      setTracking("Elini kamera görüntüsüne getir.");
+      return;
+    }
+
+    setTracking("İşaret parmağın algılandı.");
+    const x = 1 - finger.x;
+    const y = finger.y;
+    tip.style.left = `${x * 100}%`;
+    tip.style.top = `${y * 100}%`;
+
+    const dx = x - 0.5, dy = y - 0.5;
+    if (!playing || Math.max(Math.abs(dx), Math.abs(dy)) < 0.16) return;
+    wanted = Math.abs(dx) >= Math.abs(dy)
+      ? (dx > 0 ? "right" : "left")
+      : (dy > 0 ? "down" : "up");
+  }
+
+  function stopCamera(text = "Kamera kapalı.") {
+    stream?.getTracks().forEach(track => track.stop());
+    stream = null;
+    video.srcObject = null;
+    cameraView.hidden = true;
+    tip.hidden = true;
+    lastVideoTime = -1;
+    cameraButton.textContent = "Kamerayı aç";
+    setTracking(text);
+  }
+
+  cameraButton.addEventListener("click", async () => {
+    if (stream) {
+      stopCamera();
+      return;
+    }
+
+    cameraButton.disabled = true;
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error("Sayfayı localhost veya HTTPS üzerinden aç.");
+      }
+
+      setTracking("Kamera izni bekleniyor…");
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {width: {ideal: 640}, height: {ideal: 480}}
+      });
+
+      setTracking("El takibi modeli yükleniyor…");
+      if (!detector) {
+        const base = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21";
+        const {FilesetResolver, HandLandmarker} = await import(`${base}/+esm`);
+        const files = await FilesetResolver.forVisionTasks(`${base}/wasm`);
+        detector = await HandLandmarker.createFromOptions(files, {
+          baseOptions: {
+            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+          },
+          runningMode: "VIDEO",
+          numHands: 1
+        });
+      }
+
+      video.srcObject = stream;
+      await video.play();
+      cameraView.hidden = false;
+      cameraButton.textContent = "Kamerayı kapat";
+      setTracking("Elini kamera görüntüsüne getir.");
+    } catch (error) {
+      stopCamera(error.name === "NotAllowedError"
+        ? "Kamera izni verilmedi. Tarayıcının site izinlerini kontrol et."
+        : `Kamera başlatılamadı. ${error.message}`);
+    } finally {
+      cameraButton.disabled = false;
+    }
+  });
+
+  document.addEventListener("keydown", event => {
+    const direction = keys.get(event.key.toLowerCase());
+    if (!playing || !direction) return;
+    event.preventDefault();
+    wanted = direction;
+  });
+
+  startButton.addEventListener("click", () => {
+    reset();
+    playing = true;
+    lastPlayerStep = lastDroneStep = performance.now();
+    message.textContent = "Bir yön seç ve ışıkları topla.";
+    startButton.textContent = "Yeniden başlat";
+  });
+
+  function frame(now) {
+    try {
+      readHand(now);
+    } catch (error) {
+      stopCamera(`El takibi kesildi. ${error.message}`);
+    }
+
+    if (playing && (heading || wanted)) {
+      if (now - lastPlayerStep >= 150) {
+        movePlayer();
+        lastPlayerStep = now;
+      }
+      if (playing && now - lastDroneStep >= 380) {
+        moveDrones();
+        lastDroneStep = now;
+      }
+    }
+
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  window.addEventListener("pagehide", () => stopCamera());
+  reset();
+  requestAnimationFrame(frame);
+</script>
+</body>
+</html>
